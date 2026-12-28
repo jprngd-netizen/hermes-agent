@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 
 import {
   createSessionMutationClient,
-  isStalePreconditionRejection,
+  isPinOnlySessionMutationPayload,
+  isSessionMutationStalePrecondition,
   type SessionMutationIdentity,
   type SessionMutationSnapshot,
   STALE_PRECONDITION_RETRIES
@@ -126,10 +127,77 @@ describe('stale-precondition retries', () => {
     expect(writes).toBe(1)
   })
 
+  it('only a bare pin payload may spend the retry budget', () => {
+    expect(isPinOnlySessionMutationPayload({ pinned: false })).toBe(true)
+    expect(isPinOnlySessionMutationPayload({ pinned: true })).toBe(true)
+    expect(isPinOnlySessionMutationPayload({ archived: true, pinned: false })).toBe(false)
+    expect(isPinOnlySessionMutationPayload({ title: 'x' })).toBe(false)
+    expect(isPinOnlySessionMutationPayload({})).toBe(false)
+    // Only a real boolean flag is a pin edit; `{ pinned: 'false' }` is a malformed payload.
+    expect(isPinOnlySessionMutationPayload({ pinned: 'false' })).toBe(false)
+    expect(isPinOnlySessionMutationPayload({ pinned: undefined })).toBe(false)
+  })
+
   it('classifies only precondition refusals as retryable', () => {
-    expect(isStalePreconditionRejection(new Error('revision_conflict'))).toBe(true)
-    expect(isStalePreconditionRejection(new Error('stale_generation'))).toBe(true)
-    expect(isStalePreconditionRejection(new Error('permission_denied'))).toBe(false)
-    expect(isStalePreconditionRejection(new TypeError('Failed to fetch'))).toBe(false)
+    expect(isSessionMutationStalePrecondition(new Error('revision_conflict'))).toBe(true)
+    expect(isSessionMutationStalePrecondition(new Error('stale_generation'))).toBe(true)
+    expect(isSessionMutationStalePrecondition(new Error('permission_denied'))).toBe(false)
+    expect(isSessionMutationStalePrecondition(new TypeError('Failed to fetch'))).toBe(false)
+  })
+})
+
+describe('retained identities', () => {
+  const KEY = '["scope","sess-1","PATCH",{"pinned":false}]'
+  const settle = async () => { for (let i = 0; i < 10; i += 1) { await Promise.resolve() } }
+
+  /** Two concurrent same-key writes share one identity; releasing them out of order must not let
+   *  the older one evict the identity a newer call is already holding. */
+  it('a late failure never evicts a fresher same-key identity', async () => {
+    const mutate = createSessionMutationClient()
+    const gate = () => {
+      let resolve!: () => void
+      const promise = new Promise<void>((r) => {
+        resolve = r
+      })
+      return { promise, resolve }
+    }
+    const gates = Array.from({ length: 6 }, gate)
+    const identities: string[] = []
+    let reads = 0
+    const read = async () => { reads += 1; return snapshot(10) }
+    const send = async (identity: SessionMutationIdentity) => {
+      const index = identities.length
+      identities.push(identity.request_id)
+      await gates[index].promise
+      if (index < 2) { throw new Error('403: {"detail":"permission_denied"}') }
+      return { ok: true }
+    }
+
+    const first = mutate(KEY, read, send)
+    const second = mutate(KEY, read, send)
+    await settle()
+    expect(identities).toHaveLength(2)
+
+    gates[0].resolve()
+    await expect(first).rejects.toThrow('permission_denied')
+    // A retry of the same intent takes a fresh fence.
+    const third = mutate(KEY, read, send)
+    await settle()
+    expect(reads).toBe(2)
+
+    gates[1].resolve()
+    await expect(second).rejects.toThrow('permission_denied')
+
+    // The superseded failure must leave the live fence alone: a fourth call joins it, no new read.
+    const fourth = mutate(KEY, read, send)
+    await settle()
+    expect(reads).toBe(2)
+    expect(identities).toHaveLength(4)
+    expect(identities[3]).toBe(identities[2])
+
+    gates[2].resolve()
+    gates[3].resolve()
+    await expect(third).resolves.toEqual({ ok: true })
+    await expect(fourth).resolves.toEqual({ ok: true })
   })
 })

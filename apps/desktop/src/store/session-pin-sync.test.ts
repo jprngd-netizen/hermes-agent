@@ -1,11 +1,19 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesConnection } from '@/global'
+import type * as NotificationsApi from '@/store/notifications'
 import type { SessionInfo } from '@/types/hermes'
 
 const patch = vi.fn<(id: string, pinned: boolean, scope?: unknown) => Promise<{ ok: boolean }>>(() =>
   Promise.resolve({ ok: true })
 )
+
+const { notifyErrorMock } = vi.hoisted(() => ({ notifyErrorMock: vi.fn() }))
+
+vi.mock('@/store/notifications', async importOriginal => ({
+  ...(await importOriginal<typeof NotificationsApi>()),
+  notifyError: notifyErrorMock
+}))
 
 vi.mock('@/hermes', () => ({
   // The layout store reaches the profile store, which sets the request profile
@@ -37,7 +45,9 @@ import {
   tombstoneSessions
 } from '@/store/session-removal'
 
-import { readPinIntents, updatePinIntent, withoutPinIntent } from './pinned-sessions'
+import { deferred } from '../test/deferred'
+
+import { journalPinIntent, readPinIntents, updatePinIntent, withoutPinIntent } from './pinned-sessions'
 import {
   $unconfirmedPinWrites,
   capturePinEdits,
@@ -45,6 +55,7 @@ import {
   localPinToggleCount,
   resetSessionPinMirror,
   settleRemotePinWrite,
+  unpinSessionDurable,
   watchSessionPins
 } from './session-pin-sync'
 import { keepUnchangedRows } from './session-row-identity'
@@ -90,6 +101,7 @@ beforeEach(() => {
   // its page). Same reset the gateway switch uses.
   resetSessionPinMirror()
   patch.mockClear()
+  notifyErrorMock.mockClear()
 })
 
 afterEach(() => {
@@ -597,6 +609,155 @@ describe('watchSessionPins remote pull', () => {
     } finally {
       $activeGatewayProfile.set('default')
     }
+  })
+
+  it('unpins a server-flag-only row on another connection with exactly one PATCH', async () => {
+    const remoteRow = row('remote-only', { connection_id: 'remote-b', pinned: true, profile: 'default' })
+    $sessions.set([remoteRow])
+    await flush()
+
+    expect($pinnedSessionIds.get()).toEqual([])
+
+    patch.mockClear()
+    unpinSessionDurable('remote-only', remoteRow)
+
+    // One journaled intent, routed to the machine that owns the row.
+    expect(readPinIntents()['remote-only']).toMatchObject({
+      connectionId: 'remote-b',
+      pinned: false,
+      profile: 'default'
+    })
+    await flush()
+
+    expect(patch.mock.calls).toEqual([['remote-only', false, { connectionId: 'remote-b', profile: 'default' }]])
+  })
+
+  it("never unpins the active same-id chat when another connection's copy is unpinned", async () => {
+    const active = row('twin', { pinned: true, profile: 'default' })
+    const remoteRow = row('twin', { connection_id: 'remote-b', pinned: true, profile: 'default' })
+    $sessions.set([active, remoteRow])
+    await flush()
+
+    expect($pinnedSessionIds.get()).toEqual(['twin'])
+
+    patch.mockClear()
+    unpinSessionDurable('twin', remoteRow)
+    await flush()
+
+    // The active connection's pin survives; the PATCH names the remote copy only.
+    expect($pinnedSessionIds.get()).toEqual(['twin'])
+    expect(patch.mock.calls).toEqual([['twin', false, { connectionId: 'remote-b', profile: 'default' }]])
+  })
+
+  it('surfaces a permanent refusal once and settles the intent instead of retrying each refresh', async () => {
+    const remoteRow = row('denied', { connection_id: 'remote-b', pinned: true, profile: 'default' })
+    $sessions.set([remoteRow])
+    await flush()
+    patch.mockClear()
+    patch.mockImplementationOnce(() => Promise.reject(new Error('403: {"detail":"permission_denied"}')))
+
+    unpinSessionDurable('denied', remoteRow)
+    await flush()
+    await flush()
+
+    expect(notifyErrorMock).toHaveBeenCalledTimes(1)
+    expect(readPinIntents().denied).toBeUndefined()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // The settled intent is never sent again by a list refresh.
+    patch.mockClear()
+    $sessions.set([row('denied', { connection_id: 'remote-b', pinned: true, profile: 'default' })])
+    await flush()
+
+    expect(patch).not.toHaveBeenCalled()
+  })
+
+  it('lets an explicit unpin click retry after a transient write failure', async () => {
+    const remoteRow = row('flaky', { connection_id: 'remote-b', pinned: true, profile: 'default' })
+    $sessions.set([remoteRow])
+    await flush()
+    patch.mockClear()
+    patch.mockImplementationOnce(() => Promise.reject(new Error('503: upstream unavailable')))
+
+    unpinSessionDurable('flaky', remoteRow)
+    await flush()
+    await flush()
+
+    expect(patch).toHaveBeenCalledTimes(1)
+    // The failed write keeps the intent: the click is still the latest word.
+    const firstRev = readPinIntents().flaky?.rev
+    expect(readPinIntents().flaky).toMatchObject({ pinned: false })
+
+    // The user clicks Unpin again. A second journal entry under a NEW revision would be the only
+    // thing that re-sends it, so the early return must not swallow the click.
+    unpinSessionDurable('flaky', remoteRow)
+    await flush()
+
+    expect(patch).toHaveBeenCalledTimes(2)
+    expect(readPinIntents().flaky?.rev).toBeGreaterThan(firstRev ?? 0)
+  })
+
+  it('surfaces a permanent refusal again when the user retries the click', async () => {
+    const remoteRow = row('denied-again', { connection_id: 'remote-b', pinned: true, profile: 'default' })
+    $sessions.set([remoteRow])
+    await flush()
+    patch.mockClear()
+    const denied = () => Promise.reject(new Error('403: {"detail":"permission_denied"}'))
+    patch.mockImplementationOnce(denied)
+    patch.mockImplementationOnce(denied)
+
+    unpinSessionDurable('denied-again', remoteRow)
+    await flush()
+    await flush()
+
+    expect(notifyErrorMock).toHaveBeenCalledTimes(1)
+    expect(readPinIntents()['denied-again']).toBeUndefined()
+
+    // A fresh edit is a fresh verdict: the previous revision's dedup must not silence this one.
+    unpinSessionDurable('denied-again', remoteRow)
+    await flush()
+    await flush()
+
+    expect(notifyErrorMock).toHaveBeenCalledTimes(2)
+    expect(readPinIntents()['denied-again']).toBeUndefined()
+  })
+
+  it('settles a permanent refusal on the gateway it was sent to, leaving the new one alone', async () => {
+    const hangA = deferred<{ ok: boolean }>()
+    patch.mockImplementationOnce(() => hangA.promise)
+    $sessions.set([row('shared', { pinned: false })])
+    $pinnedSessionIds.set(['shared'])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // The gateway is switched while that PATCH is still out: the live bookkeeping now describes B.
+    setConnection(remote('remote-b'))
+    resetSessionPinMirror()
+    withoutPinIntent(() => $pinnedSessionIds.set(['shared']))
+    const remoteRow = row('shared', { connection_id: 'remote-b', pinned: false, profile: 'default' })
+    journalPinIntent('shared', true, remoteRow)
+    const hangB = deferred<{ ok: boolean }>()
+    patch.mockImplementationOnce(() => hangB.promise)
+    $sessions.set([remoteRow])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+    patch.mockClear()
+
+    // A's refusal lands after the switch: it must settle A's journal entry, and nothing on B's.
+    hangA.reject(new Error('403: {"detail":"permission_denied"}'))
+    await flush()
+    await flush()
+
+    expect(readPinIntents('')['shared']).toBeUndefined()
+    expect(readPinIntents().shared).toMatchObject({ pinned: true })
+
+    // B already has that same pin out: a late `mirrored.delete` would send a second PATCH for it.
+    $sessions.set([{ ...remoteRow, message_count: 3 }])
+    await flush()
+
+    expect(patch).not.toHaveBeenCalled()
+    hangB.resolve({ ok: true })
+    await flush()
   })
 
   it('adopts a remote pin on the durable lineage root, not the live tip', async () => {

@@ -19,6 +19,7 @@ import type {
 
 import {
   createSessionMutationClient,
+  isPinOnlySessionMutationPayload,
   type SessionMutationIdentity,
   type SessionMutationSnapshot,
   STALE_PRECONDITION_RETRIES
@@ -543,13 +544,12 @@ export async function mutateSessionHttp<T>(
     await after
   }
 
-  // Pin writes retry a moved fence: the sidebar and the pin-sync bookkeeping cannot
-  // surface a failed toggle to the user (they swallow or repaint it), so a 409 between
-  // the snapshot and the PATCH would silently revert the click and the next list page
-  // would re-adopt the server's stale flag. Re-reading the snapshot per attempt heals
-  // it on local and remote gateways alike. Every other mutation keeps the original
-  // contract: a conflict is shown, not retried behind the user's back.
-  const stalePreconditionRetries = 'pinned' in payload ? STALE_PRECONDITION_RETRIES : 0
+  // A bare `{ pinned }` edit is idempotent, so a stale fence is re-read and retried: pin-sync
+  // repaints the row from the answered write, and a conflict left here would silently revert
+  // the toggle on the next page. Everything else (archive carries `pinned: false` too, rename,
+  // unread, delete) keeps the original contract: show the conflict, never re-fence behind the
+  // user's back.
+  const stalePreconditionRetries = isPinOnlySessionMutationPayload(payload) ? STALE_PRECONDITION_RETRIES : 0
 
   return mutateSessionFenced(
     key,

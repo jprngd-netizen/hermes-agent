@@ -27,15 +27,22 @@ export function isDefinitiveSessionMutationRejection(error: unknown): boolean {
 
 /** A precondition refusal: nothing was written, only the row's fence moved between the
  *  snapshot and the write (a message landed, activity or a title touched the row). Safe to
- *  re-read the snapshot and re-send the same intent — exactly what a person does by hand. */
-export function isStalePreconditionRejection(error: unknown): boolean {
+ *  re-read the snapshot and re-send the same intent — exactly what a human would do. */
+export function isSessionMutationStalePrecondition(error: unknown): boolean {
   return /revision_conflict|stale_generation/.test(String(error))
 }
 
-/** Extra attempts a caller may ask for after a stale-precondition refusal. Each attempt
- *  re-reads the snapshot, so consecutive attempts are fenced on successively fresher
- *  revisions; a burst of racing writes simply spends the budget and the refusal surfaces. */
+/** Extra attempts a pin write may ask for after a stale-precondition refusal. Pins are the one
+ *  session edit whose failure path historically swallowed the conflict, so they re-fence instead. */
 export const STALE_PRECONDITION_RETRIES = 2
+
+/** Only a bare `{ pinned }` edit may spend that budget. `update`-style payloads such as an archive
+ *  (`{ archived: true, pinned: false }`) also carry `pinned`, but they decide more than the flag:
+ *  refreshing their fence behind the user's back could apply a destructive edit to a row that moved,
+ *  so they keep the show-the-conflict contract. */
+export function isPinOnlySessionMutationPayload(payload: Record<string, unknown>): boolean {
+  return Object.keys(payload).length === 1 && typeof payload.pinned === 'boolean'
+}
 
 export function createSessionMutationClient() {
   const pending = new Map<string, Promise<SessionMutationIdentity>>()
@@ -57,7 +64,12 @@ export function createSessionMutationClient() {
       pending.set(key, prepared)
     }
     let identity: SessionMutationIdentity
-    try { identity = await prepared } catch (error) { pending.delete(key); throw error }
+    try { identity = await prepared } catch (error) {
+      // Only our own entry: a concurrent caller that already dropped it may have minted a fresher
+      // one (a retry), and evicting that would lose its fence.
+      if (pending.get(key) === prepared) { pending.delete(key) }
+      throw error
+    }
     try {
       const result = await send(identity)
       const owner = sessionOwner(key)
@@ -72,8 +84,10 @@ export function createSessionMutationClient() {
       // sidebar's pin write), so a moved fence would otherwise revert the click
       // silently. Ambiguous failures never retry: the write may have committed.
       if (isDefinitiveSessionMutationRejection(error)) {
-        pending.delete(key)
-        if (stalePreconditionRetries > 0 && isStalePreconditionRejection(error)) {
+        // Drop only the identity this attempt awaited: a same-key write that already replaced it
+        // (a retry of a newer intent) must keep its own fence.
+        if (pending.get(key) === prepared) { pending.delete(key) }
+        if (stalePreconditionRetries > 0 && isSessionMutationStalePrecondition(error)) {
           return mutate(key, read, send, importing, stalePreconditionRetries - 1)
         }
       }

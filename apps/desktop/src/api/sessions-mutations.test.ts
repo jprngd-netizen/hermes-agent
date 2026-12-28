@@ -164,6 +164,22 @@ it('pin writes re-fence after a revision conflict; other edits still surface the
   expect(pins).toHaveLength(1)
 })
 
+// The retry gate is the payload shape, not the presence of a `pinned` key: an archive carries
+// `pinned: false` too, and re-fencing it would apply a destructive edit to a row that moved.
+it('an archive payload (which also carries pinned) never re-fences on a conflict', async () => {
+  const writes: unknown[] = []
+  vi.mocked(hermesApi).mockImplementation(async request => {
+    if (!request.method || request.method === 'GET') {
+      return { exists: true, runtime_revision: 3, runtime_generation: 1 } as never
+    }
+    writes.push(request.body)
+    throw new Error('revision_conflict')
+  })
+
+  await expect(setSessionArchived('archive-race', true, 'work')).rejects.toThrow('revision_conflict')
+  expect(writes).toEqual([expect.objectContaining({ archived: true, pinned: false, expected_revision: 3 })])
+})
+
 // R12: an older standalone runtime has no fencing route (its SPA catch-all answers the exact
 // marker below); sidebar edits there keep the base write. Any other refusal of the snapshot read
 // (a profile 404, permission, timeout, an unavailable authority) is never a downgrade.

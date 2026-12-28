@@ -114,7 +114,15 @@ export const $pinnedSessionIds = connectionScopedAtom(SIDEBAR_PINNED_STORAGE_KEY
   includeProfile: false
 })
 
-type PinIntentSink = (id: string, pinned: boolean) => void
+/** The row an explicit pin edit belongs to: the journal names its owner, so a replay writes that
+ *  chat (and machine), not a same-id one in whatever profile is ambient at replay time. */
+export interface PinIntentRow {
+  connection_id?: null | string
+  id: string
+  profile?: null | string
+}
+
+type PinIntentSink = (id: string, pinned: boolean, row?: PinIntentRow) => void
 
 let pinIntentSink: null | PinIntentSink = null
 let quiet = 0
@@ -122,6 +130,13 @@ let quiet = 0
 /** The pin sync journals the user's edits; without it (no sync running) nothing is kept. */
 export function setPinIntentSink(sink: null | PinIntentSink): void {
   pinIntentSink = sink
+}
+
+/** Journal an explicit pin/unpin for a row the local set does not hold (a server-flag-only pin, a
+ *  lineage alias, another connection's copy). One sink call journals exactly one intent, so the
+ *  next reconcile sends exactly one PATCH. */
+export function journalPinIntent(id: string, pinned: boolean, row?: PinIntentRow): void {
+  pinIntentSink?.(id, pinned, row)
 }
 
 /** Move the pin set to match what the gateway holds (a page's pin, a gone chat): no intent. */

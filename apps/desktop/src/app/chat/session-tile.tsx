@@ -48,7 +48,7 @@ import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
 import { useStoresSelector } from '@/lib/use-session-slice'
 import { createComposerAttachmentScope, draftTitleFor, takeSessionDraft } from '@/store/composer'
 import { $gatewaySwitching } from '@/store/gateway-switch'
-import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
+import { $pinnedSessionIds, pinSession } from '@/store/layout'
 import { useMachineState } from '@/store/machine-status'
 import { $activeGatewayProfile, $gatewaySwapTarget, $profiles } from '@/store/profile'
 import { $projectTree } from '@/store/projects'
@@ -68,6 +68,7 @@ import {
   sessionPinId
 } from '@/store/session'
 import { sessionNeedsInput } from '@/store/session-card-wait'
+import { unpinSessionDurable } from '@/store/session-pin-sync'
 import { isSessionRemovalPending } from '@/store/session-removal'
 import { requestForSessionProfile } from '@/store/session-request-router'
 import {
@@ -345,8 +346,8 @@ export function toggleTilePin(storedSessionId: string): void {
   const stored = tileStoredRow(storedSessionId)
   const pinId = stored ? sessionPinId(stored) : storedSessionId
 
-  if ($pinnedSessionIds.get().includes(pinId)) {
-    unpinSession(pinId)
+  if (stored?.pinned === true || $pinnedSessionIds.get().includes(pinId)) {
+    unpinSessionDurable(pinId, stored)
   } else {
     pinSession(pinId)
   }
@@ -1223,11 +1224,12 @@ function useTileMenuRow(storedSessionId: string): {
   pinId: string
   profile?: string
   renameable: boolean
+  rowPinned: boolean
   title: string
 } {
   const cache = useRef<{
     key: string
-    value: { pinId: string; profile?: string; renameable: boolean; title: string }
+    value: { pinId: string; profile?: string; renameable: boolean; rowPinned: boolean; title: string }
   } | null>(null)
 
   const subscribe = useCallback((onChange: () => void) => {
@@ -1245,10 +1247,14 @@ function useTileMenuRow(storedSessionId: string): {
     const title = tileTitle(storedSessionId)
     const profile = stored?.profile
     const renameable = workspaceSessionRenameable(tileWorkspaceScope(storedSessionId))
-    const key = `${pinId}\u0000${title}\u0000${profile ?? ''}\u0000${renameable}`
+    // The menu's Pin/Unpin label follows the row's backend flag too (a server-flag-only pin the
+    // local set never adopted), so a flip has to move the memo key or the open menu keeps the
+    // stale verb.
+    const rowPinned = stored?.pinned === true
+    const key = `${pinId}\u0000${title}\u0000${profile ?? ''}\u0000${renameable}\u0000${rowPinned}`
 
     if (cache.current?.key !== key) {
-      cache.current = { key, value: { pinId, profile, renameable, title } }
+      cache.current = { key, value: { pinId, profile, renameable, rowPinned, title } }
     }
 
     return cache.current.value
@@ -1271,9 +1277,11 @@ interface SessionTabMenuTarget {
  *  generic over stored ids, primary included). One source for the right-click
  *  menu and the phone picker's button menu, so the two never drift. */
 function useSessionTabActions({ onClose, onHideTabBar, storedSessionId, tabPaneId }: SessionTabMenuTarget) {
-  const { pinId, profile, renameable, title } = useTileMenuRow(storedSessionId)
+  const { pinId, profile, renameable, rowPinned, title } = useTileMenuRow(storedSessionId)
   const pinnedSessionIds = useStore($pinnedSessionIds)
-  const pinned = pinnedSessionIds.includes(pinId)
+  const stored = tileStoredRow(storedSessionId)
+  // A backend pin the local set has not adopted yet is still a pin: unpin it instead of re-pinning.
+  const pinned = pinnedSessionIds.includes(pinId) || rowPinned
 
   return {
     onArchive: () => void sessionTileDelegate()?.archiveSession(storedSessionId),
@@ -1281,7 +1289,7 @@ function useSessionTabActions({ onClose, onHideTabBar, storedSessionId, tabPaneI
     onClose,
     onDelete: () => void sessionTileDelegate()?.deleteSession(storedSessionId),
     onHideTabBar,
-    onPin: () => (pinned ? unpinSession(pinId) : pinSession(pinId)),
+    onPin: () => (pinned ? unpinSessionDurable(pinId, stored) : pinSession(pinId)),
     pinned,
     profile,
     renameable,
